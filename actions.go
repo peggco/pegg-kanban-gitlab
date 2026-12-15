@@ -30,9 +30,12 @@ type noteAPI struct {
 }
 
 type mrAPI struct {
-	IID    int    `json:"iid"`
-	WebURL string `json:"web_url"`
-	State  string `json:"state"`
+	IID            int    `json:"iid"`
+	WebURL         string `json:"web_url"`
+	State          string `json:"state"`
+	SourceBranch   string `json:"source_branch,omitempty"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
+	SHA            string `json:"sha,omitempty"`
 }
 
 type issueCLIView struct {
@@ -133,6 +136,22 @@ func commentOnIssue(ctx context.Context, c *Client, iid int, body string) (issue
 	return issueCommentResult{IID: iid, URL: webURL + "#note_" + strconv.Itoa(note.ID)}, nil
 }
 
+func commentOnMergeRequest(ctx context.Context, c *Client, iid int, body string) error {
+	if err := requirePositive(iid, "iid"); err != nil {
+		return err
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return nil
+	}
+	path, err := c.projectPath("/merge_requests/" + strconv.Itoa(iid))
+	if err != nil {
+		return err
+	}
+	var note noteAPI
+	return c.postJSON(ctx, path+"/notes", map[string]string{"body": body}, &note)
+}
+
 func issueWebURL(c *Client, iid int) string {
 	project := normalizeProject(c.project)
 	if project == "" || isNumericProject(project) {
@@ -171,6 +190,54 @@ func createMergeRequest(ctx context.Context, c *Client, input mrCreateInput) (mr
 		return mrCreateResult{}, err
 	}
 	return mrCreateResult{IID: mr.IID, WebURL: mr.WebURL, State: mr.State}, nil
+}
+
+func findOpenMergeRequest(ctx context.Context, c *Client, sourceBranch string) (mrAPI, bool, error) {
+	sourceBranch = strings.TrimSpace(sourceBranch)
+	if sourceBranch == "" {
+		return mrAPI{}, false, fmt.Errorf("source branch is required to find a merge request")
+	}
+	path, err := c.projectPath("/merge_requests")
+	if err != nil {
+		return mrAPI{}, false, err
+	}
+	query := url.Values{
+		"state":         {"opened"},
+		"source_branch": {sourceBranch},
+		"per_page":      {"100"},
+	}
+	items, err := getPaged[mrAPI](ctx, c, path, query, 100)
+	if err != nil {
+		return mrAPI{}, false, err
+	}
+	for _, mr := range items {
+		if mr.IID <= 0 {
+			continue
+		}
+		if mr.SourceBranch != "" && mr.SourceBranch != sourceBranch {
+			continue
+		}
+		if mr.State != "" && !strings.EqualFold(mr.State, "opened") && !strings.EqualFold(mr.State, "open") {
+			continue
+		}
+		return mr, true, nil
+	}
+	return mrAPI{}, false, nil
+}
+
+func mergeMergeRequest(ctx context.Context, c *Client, iid int) (mrAPI, error) {
+	if err := requirePositive(iid, "iid"); err != nil {
+		return mrAPI{}, err
+	}
+	path, err := c.projectPath("/merge_requests/" + strconv.Itoa(iid) + "/merge")
+	if err != nil {
+		return mrAPI{}, err
+	}
+	var out mrAPI
+	if err := c.putJSON(ctx, path, map[string]any{}, &out); err != nil {
+		return mrAPI{}, err
+	}
+	return out, nil
 }
 
 func requirePositive(value int, label string) error {

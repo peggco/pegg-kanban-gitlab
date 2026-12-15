@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -46,7 +47,7 @@ func TestHooksSpecsAndCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(specs) != 4 {
+	if len(specs) != 6 {
 		t.Fatalf("specs = %#v", specs)
 	}
 	want := map[string]peggplugin.HookKind{
@@ -54,6 +55,8 @@ func TestHooksSpecsAndCapability(t *testing.T) {
 		HookIssueFetch:    peggplugin.HookFilter,
 		HookRunPrepare:    peggplugin.HookFilter,
 		HookCardSucceeded: peggplugin.HookAction,
+		HookCardReviewed:  peggplugin.HookAction,
+		HookCardMerge:     peggplugin.HookFilter,
 	}
 	for _, spec := range specs {
 		kind, ok := want[spec.Name]
@@ -504,5 +507,158 @@ func TestHookRunPrepareSkipsNonGitRepo(t *testing.T) {
 	}
 	if result.Handled {
 		t.Fatal("run.prepare should be skipped for a non-git repository")
+	}
+}
+
+func TestHookRunPrepareSkipsPreparedContext(t *testing.T) {
+	repo := initGitRepo(t)
+	preparedPath := t.TempDir()
+	plugin := &Plugin{settings: Settings{Enabled: true, WorktreeRoot: ".pegg-worktrees", DefaultTargetBranch: "main"}}
+	cardContext := &RunContext{Kind: "worktree", Path: preparedPath, Branch: "pegg/existing", Base: "main", Label: "existing"}
+	cases := []RunPrepare{
+		{
+			Card:       Card{ID: "card-abc", Title: "Fix login", Context: cardContext},
+			Repo:       repo,
+			BaseBranch: "main",
+			Context:    *cardContext,
+			Prepared:   true,
+		},
+		{
+			Card:       Card{ID: "card-abc", Title: "Fix login", Context: cardContext},
+			Repo:       repo,
+			BaseBranch: "main",
+			Context:    *cardContext,
+		},
+	}
+	for i, tc := range cases {
+		payload, _ := json.Marshal(tc)
+		result, err := plugin.ExecuteHook(peggplugin.HookRequest{Name: HookRunPrepare, Value: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result == nil || !result.Handled {
+			t.Fatalf("case %d: result = %#v", i, result)
+		}
+		var prepared RunPrepare
+		if err := json.Unmarshal(result.Value, &prepared); err != nil {
+			t.Fatal(err)
+		}
+		if prepared.Context.Kind != cardContext.Kind || prepared.Context.Path != cardContext.Path ||
+			prepared.Context.Branch != cardContext.Branch || prepared.Context.Base != cardContext.Base ||
+			prepared.Context.Label != cardContext.Label {
+			t.Fatalf("case %d: context = %#v", i, prepared.Context)
+		}
+		if prepared.Card.Context == nil || prepared.Card.Context.Kind != cardContext.Kind ||
+			prepared.Card.Context.Path != cardContext.Path || prepared.Card.Context.Branch != cardContext.Branch {
+			t.Fatalf("case %d: card context = %#v", i, prepared.Card.Context)
+		}
+	}
+	if _, err := os.Stat(repo + "/.pegg-worktrees"); !os.IsNotExist(err) {
+		t.Fatalf("prepared run should not create worktrees: %v", err)
+	}
+}
+
+func TestHookCardMergeMergesMergeRequest(t *testing.T) {
+	var listed, merged bool
+	plugin := hookPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/projects/group%2Fproject/merge_requests":
+			listed = true
+			if r.URL.Query().Get("state") != "opened" || r.URL.Query().Get("source_branch") != "pegg/fix" {
+				t.Errorf("query = %s", r.URL.RawQuery)
+			}
+			fmt.Fprint(w, `[{"iid":7,"state":"opened","source_branch":"pegg/fix","web_url":"https://gitlab.com/group/project/-/merge_requests/7"}]`)
+		case r.Method == http.MethodPut && r.URL.EscapedPath() == "/projects/group%2Fproject/merge_requests/7/merge":
+			merged = true
+			fmt.Fprint(w, `{"iid":7,"state":"merged","web_url":"https://gitlab.com/group/project/-/merge_requests/7","merge_commit_sha":"def5678"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1", Title: "Fix login", Context: &RunContext{Kind: "worktree", Branch: "pegg/fix"}},
+		Context:               &RunContext{Kind: "worktree", Branch: "pegg/fix", Base: "main"},
+		Repo:                  t.TempDir(),
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "gitlab",
+	})
+	if !result.Handled {
+		t.Fatal("merge hook was not handled")
+	}
+	if !listed || !merged {
+		t.Fatalf("listed = %t, merged = %t", listed, merged)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || !out.Merged || out.Commit != "def5678" || out.URL != "https://gitlab.com/group/project/-/merge_requests/7" {
+		t.Fatalf("out = %#v", out)
+	}
+	if out.Card.Context == nil || out.Card.Context.Branch != "pegg/fix" {
+		t.Fatalf("card context lost: %#v", out.Card.Context)
+	}
+}
+
+func TestHookCardMergeNoMergeRequest(t *testing.T) {
+	plugin := hookPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.EscapedPath() == "/projects/group%2Fproject/merge_requests" {
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1"},
+		Repo:                  "group/project",
+		Branch:                "pegg/missing",
+		ChangeRequestProvider: "gitlab",
+	})
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || out.Merged || !strings.Contains(out.Message, "no open merge request") {
+		t.Fatalf("out = %#v", out)
+	}
+}
+
+func TestHookCardMergeOtherProviderNoop(t *testing.T) {
+	plugin := hookPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	})
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1", Issue: &IssueRef{Provider: "jira", Repo: "ABC"}},
+		Repo:                  "group/project",
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "bitbucket",
+	})
+	if result.Handled {
+		t.Fatal("merge hook should not be handled for another provider")
+	}
+}
+
+func TestHookCardMergeRedactsError(t *testing.T) {
+	plugin := hookPlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"message":"bad credentials hook-token"}`)
+	})
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1"},
+		Repo:                  "group/project",
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "gitlab",
+	})
+	if strings.Contains(string(result.Value), "hook-token") {
+		t.Fatalf("token leaked: %s", result.Value)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || out.Merged || !strings.Contains(out.Message, "[redacted]") {
+		t.Fatalf("out = %#v", out)
 	}
 }
